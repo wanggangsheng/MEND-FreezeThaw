@@ -74,6 +74,7 @@ MODULE MOD_MEND
     PUBLIC:: fpH
     PUBLIC:: fpH0
     PUBLIC:: fPermil
+    PUBLIC:: subFreezeThawFront_Generate
     
     PUBLIC:: fTort
     PUBLIC:: subDiffusivity
@@ -775,9 +776,485 @@ CONTAINS
             phi,rMBa, CUE, NUE,rNH4,sINI%fDOM,sINI%fNO3_Leaching,sINI%VNup_VG_GPPscaler,&
             EA_POM,EA_MOM,EA_NFix,EA_Nit,EA_Denit,kNFix,kNit,kDenit, &
             sOUT%CPOOL%TM_err,sINP%CPOOL%TM,sOUT%CPOOL%TM,sOUT%CFLUX%TOTinp,sOUT%CFLUX%TOTout,&
-            sINP%tmp, sINP%SWC, sINP%SWP, sINP%pH
+            sINP%tmp, sINP%SWC, sINP%SWP, sINP%pH, sINP%Fdep, sINP%Tdep
     !    end if
     END !!subroutine subMEND_output_rate
+
+    !-----------------------------------------------------------------------------
+    SUBROUTINE subFreezeThawFront_Generate(sINI)
+        TYPE(sMEND_INI), intent(inout) :: sINI
+
+        INTEGER :: ndays
+        INTEGER :: i, j, k
+        REAL(8), ALLOCATABLE :: STP_day(:), SWC_day(:), STP_smooth(:)
+        REAL(8), ALLOCATABLE :: SWC_phase(:), Fdep_final(:), Tdep_final(:)
+        LOGICAL, ALLOCATABLE :: is_thaw(:)
+        REAL(8) :: FT_swc_sat, FT_half_sand, FT_BD_kgm3
+
+        if (sINI%iALT_type .eq. 0) then
+            sINI%Fdep = const_FillValue
+            sINI%Tdep = const_FillValue
+            return
+        else if (sINI%iALT_type .lt. 1 .or. sINI%iALT_type .gt. 2) then
+            print*,"Freeze-thaw error: invalid iALT_type = ",sINI%iALT_type
+            stop
+        end if
+
+        FT_swc_sat = sINI%porosity
+        FT_half_sand = sINI%fTexture(1) / 2.d0
+        !! fFT_get_kt/fFT_get_kf use the bulk-density numerical convention kg m-3.
+        FT_BD_kgm3 = 2650.d0 * (1.d0 - sINI%porosity)
+
+        if (FT_swc_sat .le. 0.d0 .or. FT_swc_sat .ge. 1.d0) then
+            print*,"Freeze-thaw error: porosity must be between 0 and 1; value = ",FT_swc_sat
+            stop
+        end if
+        if (sINI%fTexture(1) .lt. 0.d0 .or. sINI%fTexture(1) .gt. 1.d0) then
+            print*,"Freeze-thaw error: Sand fraction must be between 0 and 1; value = ",sINI%fTexture(1)
+            stop
+        end if
+        if (FT_BD_kgm3 .le. 0.d0) then
+            print*,"Freeze-thaw error: derived bulk density must be positive; value (kg m-3) = ",FT_BD_kgm3
+            stop
+        end if
+
+        ndays = nDaysbwDates(sINI%sDate_beg_all, sINI%sDate_end_all)
+        if (ndays .le. 0) return
+
+        ALLOCATE(STP_day(ndays), SWC_day(ndays), STP_smooth(ndays), SWC_phase(ndays))
+        ALLOCATE(Fdep_final(ndays), Tdep_final(ndays), is_thaw(ndays))
+
+        do i = 1, ndays
+            k = (i - 1) * 24
+            STP_day(i) = sum(sINI%STP_FT(k + 1:k + 24)) / 24.d0
+            SWC_day(i) = sum(sINI%SWC(k + 1:k + 24)) / 24.d0
+        end do
+
+        CALL subFT_SmoothCentered(STP_day, 10, STP_smooth)
+        CALL subFT_BuildThawMask(sINI%sDate_beg_all, STP_smooth, is_thaw)
+        CALL subFT_FillPhaseMeanSWC(SWC_day, is_thaw, FT_swc_sat, SWC_phase)
+
+        SELECT CASE (sINI%iALT_type)
+        CASE (1)
+            CALL subFT_ComputePermafrostFronts(STP_smooth, SWC_phase, is_thaw, &
+                FT_swc_sat, FT_half_sand, FT_BD_kgm3, Fdep_final, Tdep_final)
+        CASE (2)
+            CALL subFT_ComputeSeasonalFronts(STP_smooth, SWC_phase, is_thaw, &
+                FT_swc_sat, FT_half_sand, FT_BD_kgm3, Fdep_final, Tdep_final)
+        END SELECT
+
+        do i = 1, ndays
+            do j = 1, 24
+                k = (i - 1) * 24 + j
+                sINI%Fdep(k) = Fdep_final(i)
+                sINI%Tdep(k) = Tdep_final(i)
+            end do
+        end do
+
+        DEALLOCATE(STP_day, SWC_day, STP_smooth, SWC_phase)
+        DEALLOCATE(Fdep_final, Tdep_final, is_thaw)
+    END !!subFreezeThawFront_Generate
+
+    !-----------------------------------------------------------------------------
+    SUBROUTINE subFT_SmoothCentered(x, window, y)
+        REAL(8), intent(in) :: x(:)
+        INTEGER, intent(in) :: window
+        REAL(8), intent(out) :: y(size(x))
+
+        INTEGER :: i, ibeg, iend
+        INTEGER :: left_span, right_span
+
+        left_span = (window - 1) / 2
+        right_span = window - left_span - 1
+
+        do i = 1, size(x)
+            ibeg = max(1, i - left_span)
+            iend = min(size(x), i + right_span)
+            y(i) = sum(x(ibeg:iend)) / DBLE(iend - ibeg + 1)
+        end do
+    END !!subFT_SmoothCentered
+
+    !-----------------------------------------------------------------------------
+    SUBROUTINE subFT_BuildThawMask(sDate_beg, STP_day, is_thaw)
+        CHARACTER(LEN=8), intent(in) :: sDate_beg
+        REAL(8), intent(in) :: STP_day(:)
+        LOGICAL, intent(out) :: is_thaw(size(STP_day))
+
+        INTEGER :: n, i, iyr, imo, ida
+        INTEGER :: ibeg, iend, thaw_start, thaw_end, count, candidate_end
+        INTEGER, ALLOCATABLE :: years(:)
+        CHARACTER(LEN=8) :: sDate
+
+        n = size(STP_day)
+        is_thaw = .false.
+        if (n .le. 0) return
+
+        ALLOCATE(years(n))
+        do i = 1, n
+            CALL sDate_After(i, sDate_beg, sDate)
+            CALL sDate2YMD(sDate, iyr, imo, ida)
+            years(i) = iyr
+        end do
+
+        !! Require seven consecutive nonnegative days after smoothing.
+        ibeg = 1
+        do while (ibeg .le. n)
+            iend = ibeg
+            do while (iend .lt. n)
+                if (years(iend + 1) .ne. years(ibeg)) exit
+                iend = iend + 1
+            end do
+
+            thaw_start = 0
+            thaw_end = 0
+            count = 0
+            do i = ibeg, iend
+                if (STP_day(i) .ge. 0.d0) then
+                    count = count + 1
+                else
+                    count = 0
+                end if
+                if (count .eq. 7) then
+                    thaw_start = i - 6
+                    exit
+                end if
+            end do
+
+            if (thaw_start .gt. 0) then
+                count = 0
+                do i = thaw_start + 1, iend
+                    if (STP_day(i) .lt. 0.d0) then
+                        count = count + 1
+                    else
+                        count = 0
+                    end if
+                    !! Recheck the rolling seven-day window until the 30-day minimum is met.
+                    if (count .ge. 7) then
+                        candidate_end = i - 6
+                        if (candidate_end - thaw_start .ge. 30) then
+                            thaw_end = candidate_end
+                            exit
+                        end if
+                    end if
+                end do
+                if (thaw_end .eq. 0) thaw_end = iend + 1
+                is_thaw(thaw_start:min(thaw_end - 1, iend)) = .true.
+            end if
+
+            ibeg = iend + 1
+        end do
+
+        DEALLOCATE(years)
+    END !!subFT_BuildThawMask
+
+    !-----------------------------------------------------------------------------
+    SUBROUTINE subFT_FillPhaseMeanSWC(SWC_day, is_thaw, swc_sat, SWC_phase)
+        REAL(8), intent(in) :: SWC_day(:), swc_sat
+        LOGICAL, intent(in) :: is_thaw(size(SWC_day))
+        REAL(8), intent(out) :: SWC_phase(size(SWC_day))
+
+        INTEGER :: n, ibeg, iend
+        REAL(8) :: swc_mean
+
+        n = size(SWC_day)
+        SWC_phase = 0.d0
+        if (n .le. 0) return
+
+        ibeg = 1
+        do while (ibeg .le. n)
+            iend = ibeg
+            do while (iend .lt. n)
+                if (.not. (is_thaw(iend + 1) .eqv. is_thaw(ibeg))) exit
+                iend = iend + 1
+            end do
+
+            if (any(SWC_day(ibeg:iend) .le. 0.d0)) then
+                print*,"Freeze-thaw error: SWC must be positive in phase days ",ibeg," through ",iend
+                stop
+            end if
+            swc_mean = sum(SWC_day(ibeg:iend)) / DBLE(iend - ibeg + 1)
+            if (swc_mean .gt. swc_sat) then
+                print*,"Freeze-thaw error: phase-mean SWC exceeds saturation in days ",ibeg," through ",iend
+                print*,"phase-mean SWC, saturated SWC = ",swc_mean,swc_sat
+                stop
+            end if
+
+            SWC_phase(ibeg:iend) = swc_mean
+            ibeg = iend + 1
+        end do
+    END !!subFT_FillPhaseMeanSWC
+
+    !-----------------------------------------------------------------------------
+    SUBROUTINE subFT_ComputeSeasonalFronts(STP_day, SWC_phase, is_thaw, swc_sat, &
+        half_sand, BD_kgm3, Fdep_final, Tdep_final)
+        REAL(8), intent(in) :: STP_day(:), SWC_phase(:)
+        LOGICAL, intent(in) :: is_thaw(size(STP_day))
+        REAL(8), intent(in) :: swc_sat, half_sand, BD_kgm3
+        REAL(8), intent(out) :: Fdep_final(size(STP_day)), Tdep_final(size(STP_day))
+
+        REAL(8), PARAMETER :: state_eps = 1.d-12
+        INTEGER :: i
+        REAL(8) :: DDF_state, DDT_state, DDF_thaw_start, Fdep_thaw_start
+        REAL(8) :: Fdep_previous, Tdep_previous, Fdep_candidate, Tdep_candidate
+        LOGICAL :: thaw_complete, phase_start
+
+        Fdep_final = 0.d0
+        Tdep_final = 0.d0
+        DDF_state = 0.d0
+        DDT_state = 0.d0
+        DDF_thaw_start = 0.d0
+        Fdep_thaw_start = 0.d0
+        Fdep_previous = 0.d0
+        Tdep_previous = 0.d0
+        thaw_complete = .false.
+
+        do i = 1, size(STP_day)
+            if (is_thaw(i)) then
+                phase_start = i .eq. 1
+                if (i .gt. 1) phase_start = .not. is_thaw(i - 1)
+                if (phase_start) then
+                    !! Retain the winter DDF and the frozen-front depth at thaw onset.
+                    DDF_thaw_start = DDF_state
+                    Fdep_thaw_start = Fdep_previous
+                    DDT_state = 0.d0
+                    Tdep_previous = 0.d0
+                    thaw_complete = DDF_thaw_start .le. state_eps .or. &
+                        Fdep_thaw_start .le. state_eps
+                    if (thaw_complete) then
+                        DDF_state = 0.d0
+                        DDT_state = 0.d0
+                        Fdep_previous = 0.d0
+                    end if
+                end if
+
+                if (thaw_complete) then
+                    Fdep_final(i) = 0.d0
+                    Tdep_final(i) = 0.d0
+                else
+                    !! Positive temperatures consume winter DDF and add DDT.
+                    !! Negative temperatures within the detected thaw season add DDF
+                    !! but do not erase the accumulated DDT.
+                    DDF_state = max(0.d0, DDF_state - STP_day(i))
+                    DDT_state = DDT_state + max(STP_day(i), 0.d0)
+
+                    Fdep_candidate = Fdep_thaw_start * &
+                        dsqrt(max(0.d0, DDF_state / DDF_thaw_start))
+                    Tdep_candidate = fFT_ThawDepth(DDT_state, SWC_phase(i), &
+                        swc_sat, half_sand, BD_kgm3)
+
+                    Fdep_final(i) = min(Fdep_previous, Fdep_candidate)
+                    Tdep_final(i) = max(Tdep_previous, Tdep_candidate)
+
+                    if (DDF_state .le. state_eps .or. &
+                        Tdep_final(i) .ge. Fdep_final(i)) then
+                        DDF_state = 0.d0
+                        DDT_state = 0.d0
+                        Fdep_final(i) = 0.d0
+                        Tdep_final(i) = 0.d0
+                        thaw_complete = .true.
+                    end if
+                end if
+            else
+                phase_start = i .eq. 1
+                if (i .gt. 1) phase_start = is_thaw(i - 1)
+                if (phase_start) then
+                    if (i .gt. 1 .and. .not. thaw_complete) then
+                        print*,"Freeze-thaw error: seasonal thaw ended before the fronts met at day ",i - 1
+                        stop
+                    end if
+                    DDF_state = 0.d0
+                    DDT_state = 0.d0
+                    Fdep_previous = 0.d0
+                    Tdep_previous = 0.d0
+                    thaw_complete = .false.
+                end if
+
+                !! Single-front freezing. Direction is constrained to downward only.
+                DDF_state = max(0.d0, DDF_state - STP_day(i))
+                Fdep_candidate = fFT_FrozenDepth(DDF_state, SWC_phase(i), &
+                    swc_sat, half_sand, BD_kgm3)
+                Fdep_final(i) = max(Fdep_previous, Fdep_candidate)
+                Tdep_final(i) = 0.d0
+            end if
+
+            Fdep_previous = Fdep_final(i)
+            Tdep_previous = Tdep_final(i)
+        end do
+    END !!subFT_ComputeSeasonalFronts
+
+    !-----------------------------------------------------------------------------
+    SUBROUTINE subFT_ComputePermafrostFronts(STP_day, SWC_phase, is_thaw, swc_sat, &
+        half_sand, BD_kgm3, Fdep_final, Tdep_final)
+        REAL(8), intent(in) :: STP_day(:), SWC_phase(:)
+        LOGICAL, intent(in) :: is_thaw(size(STP_day))
+        REAL(8), intent(in) :: swc_sat, half_sand, BD_kgm3
+        REAL(8), intent(out) :: Fdep_final(size(STP_day)), Tdep_final(size(STP_day))
+
+        REAL(8), PARAMETER :: state_eps = 1.d-12
+        INTEGER :: i
+        REAL(8) :: DDF_state, DDT_state, DDT_freeze_start, Tdep_freeze_start
+        REAL(8) :: Fdep_previous, Tdep_previous, Fdep_candidate, Tdep_candidate
+        LOGICAL :: freeze_complete, phase_start
+
+        Fdep_final = 0.d0
+        Tdep_final = 0.d0
+        DDF_state = 0.d0
+        DDT_state = 0.d0
+        DDT_freeze_start = 0.d0
+        Tdep_freeze_start = 0.d0
+        Fdep_previous = 0.d0
+        Tdep_previous = 0.d0
+        !! If the series begins in winter, the preceding thaw state is unknown.
+        !! Treat that incomplete initial phase as wholly frozen until the first thaw.
+        freeze_complete = .true.
+
+        do i = 1, size(STP_day)
+            if (is_thaw(i)) then
+                phase_start = i .eq. 1
+                if (i .gt. 1) phase_start = .not. is_thaw(i - 1)
+                if (phase_start) then
+                    if (i .gt. 1 .and. .not. freeze_complete) then
+                        print*,"Freeze-thaw error: permafrost freezing ended before the fronts met at day ",i - 1
+                        stop
+                    end if
+                    DDF_state = 0.d0
+                    DDT_state = 0.d0
+                    Fdep_previous = 0.d0
+                    Tdep_previous = 0.d0
+                    freeze_complete = .false.
+                end if
+
+                !! Single-front thawing. Direction is constrained to downward only.
+                DDT_state = DDT_state + max(STP_day(i), 0.d0)
+                Tdep_candidate = fFT_ThawDepth(DDT_state, SWC_phase(i), &
+                    swc_sat, half_sand, BD_kgm3)
+                Fdep_final(i) = 0.d0
+                Tdep_final(i) = max(Tdep_previous, Tdep_candidate)
+            else
+                if (i .eq. 1) then
+                    freeze_complete = .true.
+                else if (is_thaw(i - 1)) then
+                    DDT_freeze_start = DDT_state
+                    Tdep_freeze_start = Tdep_previous
+                    DDF_state = 0.d0
+                    Fdep_previous = 0.d0
+                    freeze_complete = DDT_freeze_start .le. state_eps .or. &
+                        Tdep_freeze_start .le. state_eps
+                    if (freeze_complete) then
+                        DDF_state = 0.d0
+                        DDT_state = 0.d0
+                        Tdep_previous = 0.d0
+                    end if
+                end if
+
+                if (freeze_complete) then
+                    Fdep_final(i) = 0.d0
+                    Tdep_final(i) = 0.d0
+                else
+                    !! During freezing, negative temperature adds DDF and consumes
+                    !! the residual DDT. Short warm spells reverse those degree-day
+                    !! states, while the directional front constraints remain active.
+                    DDF_state = max(0.d0, DDF_state - STP_day(i))
+                    DDT_state = max(0.d0, DDT_state + STP_day(i))
+
+                    Fdep_candidate = fFT_FrozenDepth(DDF_state, SWC_phase(i), &
+                        swc_sat, half_sand, BD_kgm3)
+                    Tdep_candidate = Tdep_freeze_start * &
+                        dsqrt(max(0.d0, DDT_state / DDT_freeze_start))
+
+                    Fdep_final(i) = max(Fdep_previous, Fdep_candidate)
+                    Tdep_final(i) = min(Tdep_previous, Tdep_candidate)
+
+                    if (DDT_state .le. state_eps .or. &
+                        Fdep_final(i) .ge. Tdep_final(i)) then
+                        DDF_state = 0.d0
+                        DDT_state = 0.d0
+                        Fdep_final(i) = 0.d0
+                        Tdep_final(i) = 0.d0
+                        freeze_complete = .true.
+                    end if
+                end if
+            end if
+
+            Fdep_previous = Fdep_final(i)
+            Tdep_previous = Tdep_final(i)
+        end do
+    END !!subFT_ComputePermafrostFronts
+
+    !-----------------------------------------------------------------------------
+    REAL(8) FUNCTION fFT_ThawDepth(DDT, swc_ref, swc_sat, half_sand, BD_kgm3)
+        REAL(8), intent(in) :: DDT, swc_ref, swc_sat, half_sand, BD_kgm3
+        REAL(8), PARAMETER :: FT_th = 86400.d0
+        REAL(8), PARAMETER :: FT_Lf = 3.337d5
+        REAL(8), PARAMETER :: FT_density = 1000.d0
+        REAL(8), PARAMETER :: FT_eps = 1.d-6
+        REAL(8) :: kt
+
+        kt = fFT_get_kt(swc_ref, swc_sat, half_sand, BD_kgm3)
+        fFT_ThawDepth = 100.d0 * dsqrt(max(0.d0, 2.d0 * kt * FT_th * DDT / &
+            (FT_Lf * FT_density * max(swc_ref, FT_eps))))
+    END !!fFT_ThawDepth
+
+    !-----------------------------------------------------------------------------
+    REAL(8) FUNCTION fFT_FrozenDepth(DDF, swc_ref, swc_sat, half_sand, BD_kgm3)
+        REAL(8), intent(in) :: DDF, swc_ref, swc_sat, half_sand, BD_kgm3
+        REAL(8), PARAMETER :: FT_th = 86400.d0
+        REAL(8), PARAMETER :: FT_Lf = 3.337d5
+        REAL(8), PARAMETER :: FT_density = 1000.d0
+        REAL(8), PARAMETER :: FT_eps = 1.d-6
+        REAL(8) :: kf
+
+        kf = fFT_get_kf(swc_ref, swc_sat, half_sand, BD_kgm3)
+        fFT_FrozenDepth = 100.d0 * dsqrt(max(0.d0, 2.d0 * kf * FT_th * DDF / &
+            (FT_Lf * FT_density * max(swc_ref, FT_eps))))
+    END !!fFT_FrozenDepth
+
+    !-----------------------------------------------------------------------------
+    !-----------------------------------------------------------------------------
+    REAL(8) FUNCTION fFT_get_kt(swc_liq, swc_sat, half_sand, BD_kgm3)
+        REAL(8), intent(in) :: swc_liq, swc_sat, half_sand, BD_kgm3
+
+        REAL(8) :: Sr, Ke, r0, solids, ksat, kdry
+
+        Sr = min(max(swc_liq / swc_sat, 1.d-6), 1.d0)
+        if (Sr .gt. 0.1d0) then
+            Ke = dlog10(Sr) + 1.d0
+        else
+            Ke = 0.7d0 * dlog10(Sr) + 1.d0
+        end if
+
+        if (half_sand .gt. 0.2d0) then
+            r0 = 2.d0
+        else
+            r0 = 3.d0
+        end if
+
+        solids = 7.7d0**half_sand * r0**(1.d0 - half_sand)
+        ksat = solids**(1.d0 - swc_sat) * 0.57d0**swc_liq * 2.2d0**(swc_sat - swc_liq)
+        kdry = (0.135d0 * BD_kgm3 + 64.7d0) / (2700.d0 - 0.947d0 * BD_kgm3)
+        fFT_get_kt = (ksat - kdry) * Ke + kdry
+    END !!fFT_get_kt
+
+    !-----------------------------------------------------------------------------
+    REAL(8) FUNCTION fFT_get_kf(swc_liq, swc_sat, half_sand, BD_kgm3)
+        REAL(8), intent(in) :: swc_liq, swc_sat, half_sand, BD_kgm3
+
+        REAL(8) :: Sr, Ke, r0, solids, ksat, kdry
+
+        Sr = swc_liq / swc_sat
+        Ke = Sr
+
+        if (half_sand .gt. 0.2d0) then
+            r0 = 2.d0
+        else
+            r0 = 3.d0
+        end if
+
+        solids = 7.7d0**half_sand * r0**(1.d0 - half_sand)
+        ksat = solids**(1.d0 - swc_sat) * 0.57d0**swc_liq * 2.2d0**(swc_sat - swc_liq)
+        kdry = (0.135d0 * BD_kgm3 + 64.7d0) / (2700.d0 - 0.947d0 * BD_kgm3)
+        fFT_get_kf = (ksat - kdry) * Ke + kdry
+    END !!fFT_get_kf
 
     !-----------------------------------------------------------------------------
     SUBROUTINE subMEND_RUN(xx, sPAR, sINI, sOUT)
@@ -820,6 +1297,11 @@ CONTAINS
         REAL(8) SpH_mean(const_nHourInYear)
         REAL(8) SIN3_mean(const_nHourInYear)
     
+        ! These run constants are needed before the first hourly subMEND_PAR call.
+        sPAR%fINP    = xx(4)
+        sPAR%rNleach = xx(42)
+        sPAR%bNup_VG = xx(43)
+
         SIN_mean = const_FillValue
         STP_mean = const_FillValue
         SFdep_mean = const_FillValue
@@ -933,18 +1415,8 @@ CONTAINS
                     sINP%SWP = sINI%SWP(k)
                     sINP%pH  = sINI%SpH(k)
 
-                    !! wgs:beg:6/9/2020:
-                    !! sPAR%fINP is assigned in subMEND_PAR, and subMEND_PAR requires sINP%tmp, SWC, SWP, pH
-                    !! It does NOT matter: at the first time-step, i.e., first hour, sPAR%fINP = 0
-                    !! sPAR%fINP will NOT be assigned a value until CALL subMEND_PAR(xx, sPAR, sINI) at the end of the hour loop
-                    !! we can solve the problem by implementing CALL subMEND_PAR() here,
-                    !! However, we need to do the same thing for 'else !! POST-DATA PERIOD',
-                    !! which makes the code too complicated
-                    !! In conclusion, it's NOT worth doing this since the ERROR only affects the 1st time step
-!!                    CALL subMEND_PAR(xx, sPAR, sINI)   !!modify parameter values by soil temperature, water potential, pH
                     sINP%SIN = sINI%SIN(k)*sPAR%fINP
                     sINP%SIN3 = sINI%SIN3(k)
-                    !! wgs:end:6/9/2020:
                 
                     if(sINI%iKinetics.eq.10) then
                         sINI%fDOM = fracDOM(sINP%SWC, sINI%porosity)  !! DOM = DOMT * fDOM
@@ -963,6 +1435,7 @@ CONTAINS
                     !                                                      sPAR%rNleach,sINI%soilDepth,1.d0)
                     sINI%fNO3_Leaching = fracNO3_Leaching(sINP%SWC,sINI%porosity,sINI%SWCFC,sINI%Ksat,sINI%Lambda,&
                         sPAR%rNleach,sINI%soilDepth,1.d0)
+                    if (sINI%iALT_type == 1 .and. sINP%tmp < 0.d0) sINI%fNO3_Leaching = 0.d0
                 
                     !!External INPUT: BEGIN
                     sOUT % CFLUX % POMadd(1) = sINP%SIN * sINI%SIN_frac(1) + sINI%SIN_other(1,1) + sINP%SIN3 * sINI%SIN3_frac(1)  !![mg POM/g soil/h], inputs to POM
@@ -1062,6 +1535,7 @@ CONTAINS
                     !                                                      sPAR%rNleach, sINI%soilDepth,1.d0)
                     sINI%fNO3_Leaching = fracNO3_Leaching(sINP%SWC,sINI%porosity,sINI%SWCFC,sINI%Ksat,sINI%Lambda,&
                         sPAR%rNleach, sINI%soilDepth,1.d0)
+                    if (sINI%iALT_type == 1 .and. sINP%tmp < 0.d0) sINI%fNO3_Leaching = 0.d0
                     !                sINP%SWC = sINI%SWC(j) + (iyr - iyr_end_all)*sINI%delta_SWC
                     !                sINP%SWC = sINI%SWC(j)*(sINI%delta_SWC**(iyr - iyr_end_all))
                     !                rRead(1) = (0.5d0 + 1d0/(1d0 + dexp(sINI%SWC_logis*(iyr - iyr_end_all))))
@@ -1298,7 +1772,12 @@ CONTAINS
     
         sOUT % MNPOOL % Fdepth =  sINP % Fdep
         sOUT % MNPOOL % Tdepth =  sINP % Tdep !!qss:mark0303
-        sOUT % MNPOOL % ALT_scalar = fALT_DEC(sOUT%MNPOOL%Fdepth, sOUT%MNPOOL%Tdepth ,sINI%soilDepth,sPAR%ALTa) !for comparison
+        if (sINI%iALT_type .eq. 0) then
+            sOUT % MNPOOL % ALT_scalar = const_FillValue
+        else
+            sOUT % MNPOOL % ALT_scalar = fALT_DEC(sOUT%MNPOOL%Fdepth, &
+                sOUT%MNPOOL%Tdepth, sINI%soilDepth, sPAR%ALTa, sINI%iALT_type) !for comparison
+        end if
 
 
         !Flux 2: POM decomposition
@@ -1767,7 +2246,7 @@ CONTAINS
             sOUT%MNFLUX%Denit(4)      = sPAR%VDenit(4) * sINP%CPOOL%ENZNm(6) * sOUT%MNPOOL%N2O/(sPAR%KsDenit(4) + sOUT%MNPOOL%N2O)
     
             !    sOUT%MNFLUX%Denitrif    = sPAR%Vdenit * sOUT % MNPOOL % NO3
-            phi = 1.D0 - fO2_scalar(sINI%sINP%SWC,sINI%porosity) !!higher SWC, lower fO2_scalar, higher phi
+            phi = 1.D0 - fO2_scalar(sINI%sINP%SWC,sINI%porosity,sINI%iALT_type) !!higher SWC, lower fO2_scalar, higher phi
             !!!    sOUT%MNFLUX%Denitrif    = sOUT%MNFLUX%Denitrif + sOUT%MNFLUX%Nitrif*phi    !!Nitrifier DeNitrification !!sINI%sINP%SWC/sINI%porosity
             sOUT % MNPOOL % NH4     = sOUT % MNPOOL % NH4 + sOUT%MNFLUX%NFix - sOUT%MNFLUX%Nitrif
             sOUT % MNPOOL % NO3     = sOUT % MNPOOL % NO3 + sOUT%MNFLUX%Nitrif * (1.d0 - phi ) - sOUT%MNFLUX%Denit(1)
@@ -2063,7 +2542,6 @@ CONTAINS
     
         !!sPARbase
         sPARbase%fRa        = xx(3)
-        sPARbase%fINP       = xx(4)
         sPARbase%VdPOM(1)   = xx(5)
         sPARbase%VdPOM(2)   = xx(5) !!xx(4)
         sPARbase%VdMOM      = xx(5) !!xx(5)
@@ -2129,8 +2607,6 @@ CONTAINS
         sPARbase%VNup_VG       = xx(39)  !! Vmax for Nitrogen uptake by VG: Vegetation
         sPARbase%KsNH4_VG     = xx(40) !!NH4
         sPARbase%KsNO3_VG     = xx(41) !!NO3
-        sPARbase%rNleach = xx(42) !!NO3
-        sPARbase%bNup_VG     = xx(43) !!
     
         sPARbase%wNUI      = xx(44)  !! exponent to compute nitrogen use index (NUI)
         sPAR%wNUI          = sPARbase%wNUI
@@ -2146,10 +2622,7 @@ CONTAINS
         sPARbase%ALTc      = xx(51)
 
         sPAR % frMB2POMO= sPARbase % frMB2POMO
-        sPAR % fINP     = sPARbase % fINP
         sPAR % Q10      = sPARbase % Q10
-        sPAR % rNleach  = sPARbase % rNleach
-        sPAR % bNup_VG = sPARbase%bNup_VG
         sPAR % fRa        = sPARbase%fRa
         sPAR % fpENZN   = sPARbase%fpENZN
 
@@ -2166,9 +2639,12 @@ CONTAINS
         end if
         wp_scalar_opt   = fSWP_OPT(wp)
         pH_scalar       = fpH(sCase,pH)
-        ALT_scalar = fALT_DEC(fdep, tdep, const_soilDepth, sPAR%ALTa)
-        ! sPAR % VdPOM(1)     = sPARbase % VdPOM(1)*pH_scalar*tp_scalar*wp_scalar_opt !!(/xx(3)/) ![mg POM/mg ENZP/h], maximum reaction rate for conversion of POM by ENZP
-        sPAR % VdPOM(1) = sPARbase % VdPOM(1)*pH_scalar*ALT_scalar*wp_scalar_opt
+        if (sINI%iALT_type .eq. 0) then
+            sPAR % VdPOM(1) = sPARbase % VdPOM(1)*pH_scalar*tp_scalar*wp_scalar_opt
+        else
+            ALT_scalar = fALT_DEC(fdep, tdep, sINI%soilDepth, sPAR%ALTa, sINI%iALT_type)
+            sPAR % VdPOM(1) = sPARbase % VdPOM(1)*pH_scalar*ALT_scalar*wp_scalar_opt
+        end if
     
         sCase = "CEL"
         if(sINI%iTmp_Func.eq.0) then
@@ -2178,9 +2654,12 @@ CONTAINS
         end if
         wp_scalar = fSWP(wp, BIOME, SOM)
         pH_scalar = fpH(sCase,pH)
-        ALT_scalar = fALT_DEC(fdep, tdep, const_soilDepth, sPAR%ALTa)
-        ! sPAR % VdPOM(2)     = sPARbase % VdPOM(2)*pH_scalar*tp_scalar*wp_scalar  !!xx(4) !!set Vd_cel = Vd_lig
-        sPAR % VdPOM(2)     = sPARbase % VdPOM(2)*pH_scalar*ALT_scalar*wp_scalar 
+        if (sINI%iALT_type .eq. 0) then
+            sPAR % VdPOM(2) = sPARbase % VdPOM(2)*pH_scalar*tp_scalar*wp_scalar
+        else
+            ALT_scalar = fALT_DEC(fdep, tdep, sINI%soilDepth, sPAR%ALTa, sINI%iALT_type)
+            sPAR % VdPOM(2) = sPARbase % VdPOM(2)*pH_scalar*ALT_scalar*wp_scalar
+        end if
     
         sCase = "Km"
         tp_scalar = fTArh(sCase, tp, const_Tref)
@@ -2201,8 +2680,12 @@ CONTAINS
         end if
         wp_scalar = fSWP(wp, BIOME, SOM)
         pH_scalar = fpH(sCase,pH)
-        ! sPAR % VdMOM        = sPARbase % VdMOM*pH_scalar*wp_scalar*tp_scalar ![mg MOM/mg ENZMAOC/h], maximum reaction rate for conversion of MAOC by ENZMAOC xx(5)
-        sPAR % VdMOM        = sPARbase % VdMOM*pH_scalar*wp_scalar*ALT_scalar
+        if (sINI%iALT_type .eq. 0) then
+            sPAR % VdMOM = sPARbase % VdMOM*pH_scalar*wp_scalar*tp_scalar
+        else
+            ALT_scalar = fALT_DEC(fdep, tdep, sINI%soilDepth, sPAR%ALTa, sINI%iALT_type)
+            sPAR % VdMOM = sPARbase % VdMOM*pH_scalar*wp_scalar*ALT_scalar
+        end if
 
         sCase = "Km"
         tp_scalar = fTArh(sCase, tp, const_Tref)
@@ -2256,9 +2739,12 @@ CONTAINS
         !        tp_scalar = fTQ10_MEND(sCase,tp, const_Tref, sPAR % Q10)
         !    end if
         wp_scalar = fSWP(wp, BIOME, SOM)  !!same as Cellulose-decomposition
-        ALT_scalar = fALT_DEC(fdep, tdep, const_soilDepth, sPAR%ALTa)
-        ! sPAR % Vg        = sPARbase % Vg*tp_scalar !!*wp_scalar !![mg DOM/mg MB/h], maximum uptake rate of DOM by MB  xx(17)
-        sPAR % Vg        = sPARbase % Vg*ALT_scalar
+        if (sINI%iALT_type .eq. 0) then
+            sPAR % Vg = sPARbase % Vg*tp_scalar
+        else
+            ALT_scalar = fALT_DEC(fdep, tdep, sINI%soilDepth, sPAR%ALTa, sINI%iALT_type)
+            sPAR % Vg = sPARbase % Vg*ALT_scalar
+        end if
 
         sPAR % alpha     = sPARbase % alpha!!xx(18) ![-], alpha = Vm/(Vm + Vg) <= 0.5
     
@@ -2270,8 +2756,11 @@ CONTAINS
         !        tp_scalar = fTQ10_MEND(sCase,tp, const_Tref, sPAR % Q10)
         !    end if
         !    Vm0 = xx(17) * sPAR%alpha/(1.D0 - sPAR%alpha)
-        ! sPAR % Vm         = sPARbase % Vm*tp_scalar !!*wp_scalar ![1/h], specific microbial maintenance rate
-        sPAR % Vm         = sPARbase % Vm*ALT_scalar
+        if (sINI%iALT_type .eq. 0) then
+            sPAR % Vm = sPARbase % Vm*tp_scalar
+        else
+            sPAR % Vm = sPARbase % Vm*ALT_scalar
+        end if
      
         sCase = "Km"
         tp_scalar = fTArh(sCase, tp, const_Tref)
@@ -2293,7 +2782,7 @@ CONTAINS
         !! use the same fSWP as fSWP_A2D
         !    if(sINI%iSWP_die.eq.0) then
         wp_scalar_low = fSWP_A2D(wp, sPARbase % SWP_A2D, sPARbase%wdorm)  !!negative effect  !!wdie
-        ! ALT_scalar_low = fALT_A2D(fdep, tdep, const_soilDepth,sPAR%ALTa,sPAR%ALTb)
+        ! ALT_scalar_low = fALT_A2D(fdep, tdep, sINI%soilDepth,sPAR%ALTa,sPAR%ALTb)
         !    else
         !        wp_scalar_low =  fSWP_Death(wp,SWPmin,sPAR%wdie)
         !    end if
@@ -2312,9 +2801,6 @@ CONTAINS
         wp_scalar     = fSWP_D2A(wp, sPAR % SWP_D2A, sPAR % wdorm)  !!positive effect, increase with increasing SWC or SWP
         wp_scalar_low = fSWP_A2D(wp, sPAR % SWP_A2D, sPAR % wdorm)  !!negative effect
 
-        ALT_scalar     = fALT_D2A(fdep, tdep, const_soilDepth,sPAR%ALTb,sPAR%ALTc) 
-        ALT_scalar_low = fALT_A2D(fdep, tdep, const_soilDepth,sPAR%ALTb,sPAR%ALTc)
-
         sCase = "MR"
         tp_scalar = fTArh(sCase, tp, const_Tref)
         !    if(sINI%iTmp_Func.eq.0) then
@@ -2322,22 +2808,32 @@ CONTAINS
         !    else
         !        tp_scalar = fTQ10_MEND(sCase,tp, const_Tref, sPAR % Q10)
         !    end if
-        ! sPAR % VmA2D = sPARbase%Vm*tp_scalar*wp_scalar_low!!mark0306
-        ! sPAR % VmD2A = sPARbase%Vm*tp_scalar*wp_scalar
-        sPAR % VmA2D = sPARbase%Vm*ALT_scalar_low
-        sPAR % VmD2A = sPARbase%Vm*ALT_scalar
+        if (sINI%iALT_type .eq. 0) then
+            sPAR % VmA2D = sPARbase%Vm*tp_scalar*wp_scalar_low
+            sPAR % VmD2A = sPARbase%Vm*tp_scalar*wp_scalar
+        else
+            ALT_scalar = fALT_D2A(fdep, tdep, sINI%soilDepth, &
+                sPAR%ALTb, sPAR%ALTc, sINI%iALT_type)
+            ALT_scalar_low = fALT_A2D(fdep, tdep, sINI%soilDepth, &
+                sPAR%ALTb, sPAR%ALTc, sINI%iALT_type)
+            sPAR % VmA2D = sPARbase%Vm*ALT_scalar_low
+            sPAR % VmD2A = sPARbase%Vm*ALT_scalar
+        end if
     
         !![9] MICROBIAL UPTAKE of NH4 & NO3
         sCase = "NH4"
         tp_scalar = fTArh(sCase, tp, const_Tref)
-        ALT_scalar = fALT_DEC(fdep, tdep, const_soilDepth,sPAR%ALTa)
         !    if(sINI%iTmp_Func.eq.0) then
         !        tp_scalar = fTArh(sCase, tp, const_Tref)
         !    else
         !        tp_scalar = fTQ10_MEND(sCase,tp, const_Tref, sPAR % Q10)
         !    end if
-        ! sPAR % VNup_MB      = sPARbase % VNup_MB*tp_scalar !![mg N/mg MBN/h], maximum uptake rate of NH4 or NO3 by MB  xx(28)
-        sPAR % VNup_MB      = sPARbase % VNup_MB*ALT_scalar
+        if (sINI%iALT_type .eq. 0) then
+            sPAR % VNup_MB = sPARbase % VNup_MB*tp_scalar
+        else
+            ALT_scalar = fALT_DEC(fdep, tdep, sINI%soilDepth, sPAR%ALTa, sINI%iALT_type)
+            sPAR % VNup_MB = sPARbase % VNup_MB*ALT_scalar
+        end if
     
         sCase = "Km"
         tp_scalar = fTArh(sCase, tp, const_Tref)
@@ -2354,8 +2850,12 @@ CONTAINS
         !!-----------------------------------------
         sCase = "NFIX"
         tp_scalar = fTArh(sCase, tp, const_Tref)
-        ! sPAR%VNif = sPARbase%Vnif * tp_scalar
-        sPAR%VNif = sPARbase%Vnif * ALT_scalar
+        if (sINI%iALT_type .eq. 0) then
+            sPAR%VNif = sPARbase%Vnif*tp_scalar
+        else
+            ALT_scalar = fALT_DEC(fdep, tdep, sINI%soilDepth, sPAR%ALTa, sINI%iALT_type)
+            sPAR%VNif = sPARbase%Vnif*ALT_scalar
+        end if
     
         sCase = "Km"
         tp_scalar = fTArh(sCase, tp, const_Tref)
@@ -2372,8 +2872,12 @@ CONTAINS
         !        tp_scalar = fTQ10_MEND(sCase,tp, const_Tref, sPAR % Q10)
         !    end if
         wp_scalar_opt   = fWFP_PieceWise(sCase,wfp)
-        ! sPAR % VNit     = sPARbase % Vnit*wp_scalar_opt*tp_scalar !!xx(31)
-        sPAR % VNit     = sPARbase % Vnit*wp_scalar_opt*ALT_scalar
+        if (sINI%iALT_type .eq. 0) then
+            sPAR % VNit = sPARbase % Vnit*wp_scalar_opt*tp_scalar
+        else
+            ALT_scalar = fALT_DEC(fdep, tdep, sINI%soilDepth, sPAR%ALTa, sINI%iALT_type)
+            sPAR % VNit = sPARbase % Vnit*wp_scalar_opt*ALT_scalar
+        end if
     
         sCase = "Km"
         tp_scalar = fTArh(sCase, tp, const_Tref)
@@ -2388,8 +2892,12 @@ CONTAINS
         !        tp_scalar = fTQ10_MEND(sCase,tp, const_Tref, sPAR % Q10)
         !    end if
         wp_scalar_opt   = fWFP_PieceWise(sCase,wfp)
-        ! sPAR % VDenit(1)   = sPARbase % VDenit(1)*wp_scalar_opt*tp_scalar  !!xx(32)
-        sPAR % VDenit(1)   = sPARbase % VDenit(1)*wp_scalar_opt*ALT_scalar
+        if (sINI%iALT_type .eq. 0) then
+            sPAR % VDenit(1) = sPARbase % VDenit(1)*wp_scalar_opt*tp_scalar
+        else
+            ALT_scalar = fALT_DEC(fdep, tdep, sINI%soilDepth, sPAR%ALTa, sINI%iALT_type)
+            sPAR % VDenit(1) = sPARbase % VDenit(1)*wp_scalar_opt*ALT_scalar
+        end if
 
         sCase = "Km"
         tp_scalar = fTArh(sCase, tp, const_Tref)
@@ -2399,8 +2907,8 @@ CONTAINS
         sCase = "DENITRIF_NO2"
         tp_scalar = fTArh(sCase, tp, const_Tref)
         wp_scalar_opt   = fWFP_PieceWise(sCase,wfp)
+        if (sINI%iALT_type .ne. 0) tp_scalar = ALT_scalar
         sPAR % VDenit(2)   = sPARbase % VDenit(2)*tp_scalar*wp_scalar_opt
-        ! sPAR % VDenit(2)   = sPARbase % VDenit(2)*ALT_scalar*wp_scalar_opt
     
         sCase = "Km"
         tp_scalar = fTArh(sCase, tp, const_Tref)
@@ -2410,8 +2918,8 @@ CONTAINS
         sCase = "DENITRIF_NO"
         tp_scalar = fTArh(sCase, tp, const_Tref)
         wp_scalar_opt   = fWFP_PieceWise(sCase,wfp)
+        if (sINI%iALT_type .ne. 0) tp_scalar = ALT_scalar
         sPAR % VDenit(3)   = sPARbase % VDenit(3)*tp_scalar*wp_scalar_opt
-        ! sPAR % VDenit(3)   = sPARbase % VDenit(3)*ALT_scalar*wp_scalar_opt
     
         sCase = "Km"
         tp_scalar = fTArh(sCase, tp, const_Tref)
@@ -2421,6 +2929,7 @@ CONTAINS
         sCase = "DENITRIF_N2O"
         tp_scalar = fTArh(sCase, tp, const_Tref)
         wp_scalar_opt   = fWFP_PieceWise(sCase,wfp)
+        if (sINI%iALT_type .ne. 0) tp_scalar = ALT_scalar
         sPAR % VDenit(4)   = sPARbase % VDenit(4)*tp_scalar*wp_scalar_opt
     
         sCase = "Km"
@@ -3163,7 +3672,8 @@ CONTAINS
         return
     END !!function fO2_CONC
     !------------------------------------------------------------------
-    REAL(8) function fO2_scalar(SWC,Porosity)
+    REAL(8) function fO2_scalar(SWC,Porosity,iALT_type)
+        integer, optional, intent(in) :: iALT_type
         !!O2 saturation level in soil
         !!Davidson et al., 2012, GCB, 18: 371-384
         !!ARGUMENTS:
@@ -3177,8 +3687,11 @@ CONTAINS
         Ks_O2   = fO2_CONC(0.5D0*Porosity,Porosity)
         O2_CONC = fO2_CONC(SWC,Porosity)
     
-        !fO2_scalar = O2_CONC/(O2_CONC + Ks_O2)  !!20250219
-        fO2_scalar = max( O2_CONC/(O2_CONC + Ks_O2), 0.4d0)
+        fO2_scalar = O2_CONC/(O2_CONC + Ks_O2)
+        if (present(iALT_type)) then
+            if (iALT_type == 1) return
+        end if
+        fO2_scalar = max(fO2_scalar, 0.4d0)
         return
     END !!function fO2_scalar
 
@@ -3285,199 +3798,183 @@ CONTAINS
     !! ALT SCALAR: BEGIN !qss:2024/02/02
     !------------------------------------------------------------------
     !------------------------------------------------------------------
-    REAL(8) FUNCTION fALT_DEC(Fdep,Tdep,soilDepth,ALTa) 
+    REAL(8) FUNCTION fALT_DEC(Fdep,Tdep,Depth,ALTa,iALT_type) 
         !! ALT Scalar for available substrate
         !! ALTa = 0.54, ALTb = 0.15
         !! (Hayes et al., 2014, ERL, fig.2)(Liu et al., 2020, GBC, Eq.2)
         !!ARGUMENTS:
-        REAL(8), intent(in):: Fdep, Tdep, soilDepth,ALTa
+        REAL(8), intent(in):: Fdep, Tdep, Depth,ALTa
+        INTEGER, intent(in):: iALT_type
         !!LOCAL VARIABLES
         REAL(8) ALT, ALT_scalar
 
-        ALT = soilDepth
+        SELECT CASE (iALT_type)
+        CASE (0)
+            fALT_DEC = const_FillValue
+        CASE (1)
+            ALT = 0.0d0
+            ALT_scalar = 0.0d0
 
-        IF (Fdep.gt.0) THEN
-            if (Tdep > 0) then
-                ALT = MAX(Tdep, Tdep + soilDepth - Fdep)
-            else
-                ALT = MAX(soilDepth - Fdep, 0.0d0)
-            end if
-        END IF
+            IF (Tdep.gt.0) THEN
+                if (Fdep.eq.0) then
+                    ALT = MIN(Tdep, Depth)
+                else
+                    ALT = MAX(Depth - Tdep, 0.0d0)
+                end if
+            END IF
 
-        ALT_scalar = MIN(ALT / soilDepth, 1.0d0)
+            ALT_scalar = MIN(ALT / Depth, 1.0d0)
 
-        fALT_DEC = MAX((ALTa + 1.0d0) * ALT_scalar / (ALTa + ALT_scalar), 0.15d0)
+            fALT_DEC = MAX((ALTa + 1.0d0) * ALT_scalar / (ALTa + ALT_scalar), 0.05d0)
 
-        if(Fdep.gt.0 .and. Tdep.eq.0) then
+            if(Tdep.gt.0 .and. Fdep.gt.0) then
+                ALT_scalar = min(Fdep/Depth, 1.0D0)
+                fALT_DEC = max(1.0d0 - ((ALTa + 1.0d0) * ALT_scalar/(ALTa + ALT_scalar)), 0.05d0)
+            endif
+        CASE (2)
+            ALT = Depth
 
-            ALT_scalar = min(Fdep/soilDepth, 1.0D0)
+            IF (Fdep.gt.0) THEN
+                if (Tdep > 0) then
+                    ALT = MAX(Tdep, Tdep + Depth - Fdep)
+                else
+                    ALT = MAX(Depth - Fdep, 0.0d0)
+                end if
+            END IF
 
-            fALT_DEC = max(1.0d0 - ((ALTa + 1.0d0) * ALT_scalar/(ALTa + ALT_scalar)), 0.15d0)
-        endif
+            ALT_scalar = MIN(ALT / Depth, 1.0d0)
+
+            fALT_DEC = MAX((ALTa + 1.0d0) * ALT_scalar / (ALTa + ALT_scalar), 0.15d0)
+
+            if(Fdep.gt.0 .and. Tdep.eq.0) then
+                ALT_scalar = min(Fdep/Depth, 1.0D0)
+                fALT_DEC = max(1.0d0 - ((ALTa + 1.0d0) * ALT_scalar/(ALTa + ALT_scalar)), 0.15d0)
+            endif
+        CASE DEFAULT
+            print*,"ALT error: invalid iALT_type = ",iALT_type
+            stop
+        END SELECT
 
         return
     END !!fALT_DEC
     !------------------------------------------------------------------
-    REAL(8) FUNCTION fALT_A2D(Fdep,Tdep,soilDepth,ALTb,ALTc) 
+    REAL(8) FUNCTION fALT_A2D(Fdep,Tdep,Depth,ALTb,ALTc,iALT_type) 
         !!ALT Scalar for Microbial Dormancy
         !!fA2D=0, all  active
         !!ARGUMENTS:
-        REAL(8), intent(in):: Fdep, Tdep, soilDepth, ALTb, ALTc
+        REAL(8), intent(in):: Fdep, Tdep, Depth, ALTb, ALTc
+        INTEGER, intent(in):: iALT_type
         !!LOCAL VARIABLES
         REAL(8) ALT, ALT_scalar
 
-        ALT = soilDepth
+        SELECT CASE (iALT_type)
+        CASE (0)
+            fALT_A2D = const_FillValue
+        CASE (1)
+            ALT = 0.0d0
+            ALT_scalar = 0.0D0
 
-        IF (Fdep > 0) THEN
-            if (Tdep > 0) then
-                ALT = MAX(Tdep, Tdep + soilDepth - Fdep)
-            else
-                ALT = MAX(soilDepth - Fdep, 0.0d0)
-            end if
-        END IF
+            IF (Tdep > 0) THEN
+                if (Fdep == 0) then
+                    ALT = MIN(Tdep, Depth)
+                else
+                    ALT = MAX(Depth - Tdep, 0.0d0)
+                end if
+            END IF
 
-        ALT_scalar = MIN(ALT / soilDepth, 1.0d0)
+            ALT_scalar = MIN(ALT / Depth, 1.0d0)
 
-        fALT_A2D = max(ALTb * (1.0d0-ALT_scalar)/(ALTb + ALT_scalar), ALTc)
+            fALT_A2D = max(ALTb * (1.0d0-ALT_scalar)/(ALTb + ALT_scalar), ALTc)
 
-        if(Fdep.gt.0 .and. Tdep.eq.0) then
+            if(Tdep.gt.0 .and. Fdep.gt.0) then
+                ALT_scalar = min(Fdep/Depth, 1.0D0)
+                fALT_A2D = max(1.0d0 - ((1.0d0 - ALT_scalar)/(ALTb + ALT_scalar)), ALTc)
+            endif
+        CASE (2)
+            ALT = Depth
 
-            ALT_scalar = min(Fdep/soilDepth, 1.0D0)
+            IF (Fdep > 0) THEN
+                if (Tdep > 0) then
+                    ALT = MAX(Tdep, Tdep + Depth - Fdep)
+                else
+                    ALT = MAX(Depth - Fdep, 0.0d0)
+                end if
+            END IF
 
-            fALT_A2D = max(1.0d0 - ((1.0d0 - ALT_scalar)/(ALTb + ALT_scalar)), ALTc)
-        endif
+            ALT_scalar = MIN(ALT / Depth, 1.0d0)
+
+            fALT_A2D = max(ALTb * (1.0d0-ALT_scalar)/(ALTb + ALT_scalar), ALTc)
+
+            if(Fdep.gt.0 .and. Tdep.eq.0) then
+                ALT_scalar = min(Fdep/Depth, 1.0D0)
+                fALT_A2D = max(1.0d0 - ((1.0d0 - ALT_scalar)/(ALTb + ALT_scalar)), ALTc)
+            endif
+        CASE DEFAULT
+            print*,"ALT error: invalid iALT_type = ",iALT_type
+            stop
+        END SELECT
 
         return
     END !!fALT_A2D
     !------------------------------------------------------------------
-    REAL(8) FUNCTION fALT_D2A(Fdep,Tdep,soilDepth,ALTb,ALTc) 
+    REAL(8) FUNCTION fALT_D2A(Fdep,Tdep,Depth,ALTb,ALTc,iALT_type) 
         !! ALT Scalar for Microbial Reactivation
         !! (Hayes et al., 2014, ERL, fig.2)(Liu et al., 2020, GBC, Eq.2)
         !!ARGUMENTS:
-        REAL(8), intent(in):: Fdep, Tdep, soilDepth, ALTb, ALTc
+        REAL(8), intent(in):: Fdep, Tdep, Depth, ALTb, ALTc
+        INTEGER, intent(in):: iALT_type
         !!LOCAL VARIABLES
         REAL(8) ALT, ALT_scalar
 
-        ALT = soilDepth
+        SELECT CASE (iALT_type)
+        CASE (0)
+            fALT_D2A = const_FillValue
+        CASE (1)
+            ALT = 0.0d0
+            ALT_scalar = 0.0D0
 
-        IF (Fdep.gt.0) THEN
-            if (Tdep > 0) then
-                ALT = MAX(Tdep, Tdep + soilDepth - Fdep)
-            else
-                ALT = MAX(soilDepth - Fdep, 0.0d0)
-            end if
-        END IF
+            IF (Tdep.gt.0) THEN
+                if (Fdep == 0) then
+                    ALT = MIN(Tdep, Depth)
+                else
+                    ALT = MAX(Depth - Tdep, 0.0d0)
+                end if
+            END IF
 
-        ALT_scalar = MIN(ALT / soilDepth, 1.0d0)
+            ALT_scalar = MIN(ALT / Depth, 1.0d0)
 
-        fALT_D2A = max((ALTb + 1.d0) * ALT_scalar/(ALTb + ALT_scalar), ALTc)
+            fALT_D2A = max((ALTb + 1.d0) * ALT_scalar/(ALTb + ALT_scalar), ALTc)
 
-        if(Fdep.gt.0 .and. Tdep.eq.0) then
+            if(Fdep.gt.0 .and. Tdep.gt.0) then
+                ALT_scalar = min(Fdep/Depth, 1.0D0)
+                fALT_D2A = max(1.0d0-((ALTb + 1.d0) * ALT_scalar/(ALTb + ALT_scalar)), ALTc)
+            endif
+        CASE (2)
+            ALT = Depth
 
-            ALT_scalar = min(Fdep/soilDepth, 1.0D0)
+            IF (Fdep.gt.0) THEN
+                if (Tdep > 0) then
+                    ALT = MAX(Tdep, Tdep + Depth - Fdep)
+                else
+                    ALT = MAX(Depth - Fdep, 0.0d0)
+                end if
+            END IF
 
-            fALT_D2A = max(1.0d0-((ALTb + 1.d0) * ALT_scalar/(ALTb + ALT_scalar)), ALTc)
-        endif
+            ALT_scalar = MIN(ALT / Depth, 1.0d0)
+
+            fALT_D2A = max((ALTb + 1.d0) * ALT_scalar/(ALTb + ALT_scalar), ALTc)
+
+            if(Fdep.gt.0 .and. Tdep.eq.0) then
+                ALT_scalar = min(Fdep/Depth, 1.0D0)
+                fALT_D2A = max(1.0d0-((ALTb + 1.d0) * ALT_scalar/(ALTb + ALT_scalar)), ALTc)
+            endif
+        CASE DEFAULT
+            print*,"ALT error: invalid iALT_type = ",iALT_type
+            stop
+        END SELECT
 
         return
     END !!fALT_D2A  mark0304
-    !------------------------------------------------------------------
-    ! REAL(8) FUNCTION fZt(Kt,th,Lf,ICEdensity,SWC_mean,DDT,ALT0) 
-    !     !! Thaw depth (ALT)
-    !     !! Stefan solution 
-    !     !!ARGUMENTS:
-    !     REAL(8), intent(in):: Kt, th, Lf, ICEdensity, ALT0
-    !     REAL(8), intent(in):: SWC_mean
-    !     !!LOCAL VARIABLES
-        
-    !     fZt = dsqrt(2.d0*Kt*th*DDT /(Lf*ICEdensity*SWC_mean)) * 100 + ALT0  !unit: cm
-
-    !     return
-    ! END !!fZt
-    !------------------------------------------------------------------
-    ! REAL(8) FUNCTION fDDT(date,STP)
-    !     !! Thawing index
-    !     !!ARGUMENTS:
-    !     REAL(8), intent(in):: date(:), STP(:)
-    !     REAL(8), DIMENSION(size(STP)):: ddt_list
-    !     REAL(8), DIMENSION(size(STP)):: year_data !iYear
-    !     REAL(8) n, year, i, count
-    !     REAL(8) thawing_start, thawing_end !thawing period
-
-    !     n = size(STP)
-
-    !     ddt_list = 0.d0
-    !     year_data = 0.d0
-
-    !     do year = minval(date), maxval(date)
-    !        count = 0
-    !        thawing_start = 0
-    !        thawing_end = 0
-
-    !        do i = 1, n
-    !           if (year == int(date(i))) then
-    !              if (STP(i) >= 0.0) then
-    !                count = count + 1
-    !              elseif (STP(i) < 0.0) then
-    !                if (count < 7) then
-    !                    count = 0
-    !                 else
-    !                    thawing_end = i
-    !                    count = 0
-    !                 end if
-    !              end if
-    !              if (count == 7) then
-    !                 thawing_start = i - 6
-    !              end if
-    !           end if
-    !         end do
-
-    !         if (thawing_start > 0 .and. thawing_end > 0) then
-    !            STP(thawing_start:thawing_end) = fTcum(STP(thawing_start:thawing_end))
-    !         end if
-
-    !         STP(1:thawing_start-1) = 0.0
-    !         STP(thawing_end+1:n) = 0.0
-
-    !         ddt_list = ddt_list + STP
-    !     end do
-
-    !     ddt_list = round(ddt_list)
-    !     return
-    ! END !!fDDT
-    ! !------------------------------------------------------------------
-    ! REAL(8) function fTcum(STP)
-    !     !! cumulative STP, for DDT calculation
-    !     !!ARGUMENTS:
-    !     REAL(8), intent(in):: STP(:)
-    !     REAL(8), DIMENSION(size(STP)):: TcumArray
-    !     integer :: i
-    !     real :: sum
-
-    !     sum = 0
-
-    !     do i = 1, size(STP)
-    !        sum = sum + STP(i)
-    !        TcumArray(i) = sum
-    !     end do
-
-    ! END !!fTcum
-    !------------------------------------------------------------------   
-    ! REAL(8) FUNCTION fKt(SWCres,SWCsat,half_Sand,BD)
-    !     !! Soil thermal conductivity [W m-1 K-1]
-    !     !! Johansen (1975) model
-
-    !     Sr = SWCres/SWCsat  !degree of saturation
-    !     Ke = dlog10(Sr) + 1.D0  !Kersten number for unfrozen soils
-
-    !     Ks = 7.7d0**half_Sand * 2.d0**(1-half_Sand) !solids thermal conductivity
-
-
-    !     Kdry = (0.135d0*BD + 64.7d0)/(2700-0.947d0*BD) !dry thermal conductivity, BD: bulk density
-
-    !     fKt = Ke*(Ksat-Kdry)+Kdry
-    !     return
-    ! END !!fKt
     !------------------------------------------------------------------
     !! ALT Scalar: END
     !!=================================================================
@@ -4893,4 +5390,3 @@ CONTAINS
 
 !end module TMEND           
 END MODULE MOD_MEND
-

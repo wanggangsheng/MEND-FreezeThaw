@@ -19,7 +19,7 @@ SUBROUTINE MENDIN(sSCE,sINI)
 #endif
     USE MOD_OPT_TYPE
     USE MOD_MEND_TYPE
-    USE MOD_MEND,   only: fSWC2SWP,fSWP2SWC,sINP_Read,subMEND_INI_Read
+    USE MOD_MEND,   only: fSWC2SWP,fSWP2SWC,sINP_Read,subMEND_INI_Read,subFreezeThawFront_Generate
     USE MOD_MEND,   only: sOUT_ALL_tscale,subMEND_Files_Open!!sOUT_OPT  !!function
     USE MOD_String, only: StrCompress
     USE MOD_USRFS,  only: nDaysbwDates,nMonsbwDates,nDaysofMon
@@ -53,7 +53,8 @@ SUBROUTINE MENDIN(sSCE,sINI)
     character(len=200)  :: sRead2
     
     integer             :: ndays,nmons  
-    integer             :: nRow_skip,nVAR
+    integer             :: nRow_skip
+    real(8)             :: itw_values(8)
     CHARACTER(LEN=2)    :: str2
     character(len=8)    :: sDate 
     character(len=10)   :: sUnits,ststep
@@ -76,17 +77,17 @@ SUBROUTINE MENDIN(sSCE,sINI)
     REAL(8)             :: Altitude, GPPref
     INTEGER             :: iGPPscaler
     integer             :: iModel
+    integer             :: iALT_type
     integer             :: iSA_range(3)
     CHARACTER(len=3)    :: ssMEND
     CHARACTER(len=20)   :: Dir_Input, Dir_Output
     character(len=8)    :: ssDate_beg_all, ssDate_end_all, ssDate_beg_sim, ssDate_end_sim
 
-    character(len=20)   :: sfilename_ST(20), sfilename_SM(20), sfilename_type1(20), sfilename_type3(20), sfilename_pH(20)
-    character(len=20)   :: sfilename_Fdep(20), sfilename_Tdep(20)
-    integer             :: ifdata_ST, nfile_ST
-    integer             :: ifdata_Fdep, nfile_Fdep, ifdata_Tdep, nfile_Tdep    
-    character(len=10)   :: sUnits_ST, sUnits_Fdep, sUnits_Tdep
-    character(len=10)   :: step_ST, step_Fdep, step_Tdep
+    character(len=20)   :: sfilename_ST(20), sfilename_STP_FT(20), sfilename_SM(20)
+    character(len=20)   :: sfilename_type1(20), sfilename_type3(20), sfilename_pH(20)
+    integer             :: ifdata_ST, nfile_ST, ifdata_STP_FT, nfile_STP_FT
+    character(len=10)   :: sUnits_ST, sUnits_STP_FT
+    character(len=10)   :: step_ST, step_STP_FT
 
     real(8)             :: vg_SWCres,vg_SWCsat,vg_alpha,vg_n, Ksat, Lambda!!van-Genuchten equation
     integer             :: ifdata_SM, nfile_SM
@@ -131,7 +132,7 @@ SUBROUTINE MENDIN(sSCE,sINI)
     character(len=10)   :: sUnits_NO3
     character(len=10)   :: step_NO3
     character(len=20)   :: sfilename_NH4(1), sfilename_NO3(1)
-    real(8)             :: ST_constant, SM_constant, NH4_constant, NO3_constant, Fdep_constant, Tdep_constant
+    real(8)             :: ST_constant, SM_constant, NH4_constant, NO3_constant
     real(8)             :: Input_type1_constant, Input_type3_constant
 
 
@@ -141,12 +142,11 @@ SUBROUTINE MENDIN(sSCE,sINI)
     !    CHARACTER(len=256) format650
     !    CHARACTER(len=sSCE%OPT_all_line_length + 1):: sline
 
-    namelist /mend_config/ sSite, sBIOME, sSOM, iModel, ssMEND, iSA_range, Altitude,GPPref, iGPPscaler, &
+    namelist /mend_config/ sSite, sBIOME, sSOM, iModel, iALT_type, ssMEND, iSA_range, Altitude,GPPref, iGPPscaler, &
         Dir_Input, Dir_Output, &
         ssDate_beg_all, ssDate_end_all, ssDate_beg_sim, ssDate_end_sim, &
         ifdata_ST, sUnits_ST, step_ST, nfile_ST, sfilename_ST, ST_constant, &
-        ifdata_Fdep, sUnits_Fdep, step_Fdep, nfile_Fdep, sfilename_Fdep, Fdep_constant, &
-        ifdata_Tdep, sUnits_Tdep, step_Tdep, nfile_Tdep, sfilename_Tdep, Tdep_constant, &
+        ifdata_STP_FT, sUnits_STP_FT, step_STP_FT, nfile_STP_FT, sfilename_STP_FT, &
         vg_SWCres, vg_SWCsat, vg_alpha, vg_n, Ksat,Lambda,&
         ifdata_SM, sUnits_SM, step_SM, nfile_SM, sfilename_SM, SM_constant, &
         ifdata_type1, sUnits_type1, step_type1, nfile_type1, sfilename_type1, Input_type1_constant, &
@@ -210,7 +210,7 @@ SUBROUTINE MENDIN(sSCE,sINI)
         "EA_NFix","EA_Nit","EA_Denit_NO3","EA_Denit_NO2","EA_Denit_NO","EA_Denit_N2O",&
         "kNFix","kNit","kDenit_NO3","kDenit_NO2","kDenit_NO","kDenit_N2O",&
         "TM_err","TMbeg","TMend","TOTinp","TOTout", &
-        "STP", "SWC", "SWP", "pH"/
+        "STP", "SWC", "SWP", "pH", "Fdep_final", "Tdep_final"/
     !!VARIABLES NAMES FOR OUTPUT FILES: END
     !!--------------------------------------------------------------------------------------
     !    if (sINI%pid.eq.0) write (*,*) '>>ENTER SUBROUTINE <MEND_INI>'
@@ -227,6 +227,8 @@ SUBROUTINE MENDIN(sSCE,sINI)
       
     !!--------------------------------------------------------------------------------------
     !Read the MEND namelist
+    iALT_type = 0
+
     open (10,file="MEND_namelist.nml",status='OLD',recl=80,delim='APOSTROPHE')
 
     read(10,nml=mend_config, iostat=ierr,iomsg=msg)
@@ -243,9 +245,15 @@ SUBROUTINE MENDIN(sSCE,sINI)
     sINI%BIOME = sBIOME
     sINI%SOM = sSOM
     sINI%iModel = iModel
+    sINI%iALT_type = iALT_type
     sINI%iSA_range = iSA_range
     
     sINI%iError = 0
+
+    if(sINI%iALT_type.lt.0 .or. sINI%iALT_type.gt.2) then
+        print*,"Namelist Error: iALT_type must be 0 (non-frozen soil), 1 (permafrost), or 2 (seasonally frozen soil)"
+        stop
+    end if
 
     
     if(StrCompress(ssMEND).eq.'C') then
@@ -485,6 +493,7 @@ SUBROUTINE MENDIN(sSCE,sINI)
     sINI%nHour = ndays*24
     sINI%nHour_sim = 24*nDaysbwDates(sINI%sDate_beg_sim,sINI%sDate_end_sim)
     ALLOCATE(sINI%STP(sINI%nHour))
+    ALLOCATE(sINI%STP_FT(sINI%nHour))
     ALLOCATE(sINI%Fdep(sINI%nHour))
     ALLOCATE(sINI%Tdep(sINI%nHour))
     ALLOCATE(sINI%SWC(sINI%nHour))
@@ -505,24 +514,19 @@ SUBROUTINE MENDIN(sSCE,sINI)
         sINI%STP = ST_constant
     end if
 
-    !!Soil frost and thaw depth data
-    if(ifdata_Fdep.eq.1) then  !!read data
-        sUnits = StrCompress(sUnits_Fdep)
-        ststep = StrCompress(step_Fdep)  !!TODO NEXT: convert data with time-step (ststep=monthly,daily) to hourly
+    !!Soil temperature data used only for freeze-thaw front generation
+    if(ifdata_STP_FT.eq.1) then
+        sUnits = StrCompress(sUnits_STP_FT)
+        ststep = StrCompress(step_STP_FT)
         is_total = 0
-        CALL sINP_Read(nfile_Fdep,sfilename_Fdep,sINI%dirinp,ststep,is_total,nmons,sINI%nHour,sINI%Fdep)
-    else  !!constant depth
-        sINI%Fdep = Fdep_constant
+        CALL sINP_Read(nfile_STP_FT,sfilename_STP_FT,sINI%dirinp,ststep,is_total,nmons,sINI%nHour,sINI%STP_FT)
+    else
+        sINI%STP_FT = sINI%STP
     end if
 
-    if(ifdata_Tdep.eq.1) then  !!read data
-        sUnits = StrCompress(sUnits_Tdep)
-        ststep = StrCompress(step_Tdep)  !!TODO NEXT: convert data with time-step (ststep=monthly,daily) to hourly
-        is_total = 0
-        CALL sINP_Read(nfile_Tdep,sfilename_Tdep,sINI%dirinp,ststep,is_total,nmons,sINI%nHour,sINI%Tdep)
-    else  !!constant depth
-        sINI%Tdep = Tdep_constant
-    end if
+    !!Soil frost and thaw depth are generated internally from STP_FT and SWC.
+    sINI%Fdep = 0.d0
+    sINI%Tdep = 0.d0
       
     !!Soil water info: Hourly or Daily
       
@@ -603,7 +607,22 @@ SUBROUTINE MENDIN(sSCE,sINI)
     
     sfilename_full = trim(sINI%dirinp)//trim(sINI%SOIL_INI_file)
     call subMEND_INI_Read(sINI%dINI,sfilename_full)
-    sINI % soilDepth    = sINI%dINI(1)  !![cm], soil depth
+    sINI % soilDepth    = sINI%dINI(1)  !![cm], Depth in SOIL_INI.dat
+    sINI % fTexture     = (/sINI%dINI(2),1.d0-sINI%dINI(2)-sINI%dINI(3),sINI%dINI(3)/) !!fraction of SAND, SILT, CLAY
+
+    SELECT CASE (sINI%iALT_type)
+    CASE (0)
+        !! Freeze-thaw quantities are not applicable to non-frozen soil.
+        !! Fill values are output/state indicators only; subMEND_PAR bypasses ALT regulation.
+        sINI%Fdep = const_FillValue
+        sINI%Tdep = const_FillValue
+    CASE (1,2)
+        CALL subFreezeThawFront_Generate(sINI)
+    CASE DEFAULT
+        !! Defensive guard; the namelist validation above should make this unreachable.
+        print*,"Namelist Error: invalid iALT_type = ",sINI%iALT_type
+        stop
+    END SELECT
     !      write(*,*)"dINI=",sINI%dINI
       
     sINI%iGPPscaler = iGPPscaler
@@ -613,6 +632,8 @@ SUBROUTINE MENDIN(sSCE,sINI)
         write(sSCE%iFout_ini,*)
         write(sSCE%iFout_ini,*)"sINI%iModel = ", sINI%iModel
         write(sSCE%iFout_ini,*)"Carbon (C) or Carbon-Nitrogen (CN) Model = ", ssMEND
+        write(sSCE%iFout_ini,*)"sINI%iALT_type = ", sINI%iALT_type, &
+            " (0: non-frozen soil, 1: permafrost, 2: seasonally frozen soil)"
         write(sSCE%iFout_ini,*)"sINI%iKinetics = ", sINI%iKinetics
         write(sSCE%iFout_ini,*)"sINI%iHR       = ", sINI%iHR
         write(sSCE%iFout_ini,*)"sINI%iTmp_Func = ", sINI%iTmp_Func
@@ -638,8 +659,9 @@ SUBROUTINE MENDIN(sSCE,sINI)
             do j=1,24 !!sINI%nHour
                 CALL sInt2Str(j,2,str2)
                 i = (k - 1)*24 + j
-                write(sINI%iFout_ITW_hour,'(A10,7f20.6)') &
-                    sDate//str2,sINI%SIN(i),sINI%STP(i),sINI%Fdep(i),sINI%Tdep(i),sINI%SWC(i),sINI%SWP(i),sINI%SpH(i),sINI%SIN3(i)
+                itw_values = [sINI%SIN(i), sINI%STP(i), sINI%Fdep(i), sINI%Tdep(i), &
+                              sINI%SWC(i), sINI%SWP(i), sINI%SpH(i), sINI%SIN3(i)]
+                write(sINI%iFout_ITW_hour,'(A10,*(ES20.11E3))') sDate//str2, itw_values
             end do
         end do
         close(sINI%iFout_ITW_hour)
@@ -650,20 +672,18 @@ SUBROUTINE MENDIN(sSCE,sINI)
     !    print*,">>>Inputs, Temperature, Water Content & Potential:"
     if(sINI%pid.eq.0) then
         nRow_skip = 2   !!skip the first 2 rows
-        nVAR = 6        !!sINI%SIN(i),sINI%STP(i),sINI%SWC(i),sINI%SWP(i),sINI%SpH(i),sINI%SIN3(i)
         sFile_inp = trim(sINI%dirout)//"ITW_hour.dat"
         sFile_out = trim(sINI%dirout)//"ITW_day.dat"
-        !        sOUT_ALL_tscale(sFile_inp,sFile_out,nRow_skip,nVAR, sINI%sDate_beg_all, sINI%sDate_beg_end,tstep,flag_avg)
-        CALL sOUT_ALL_tscale(sFile_inp, sFile_out, nRow_skip, nVAR, sINI%sDate_beg_all, sINI%sDate_end_all,1,1)
+        CALL sOUT_ALL_tscale(sFile_inp, sFile_out, nRow_skip, size(itw_values), sINI%sDate_beg_all, sINI%sDate_end_all,1,1)
         CALL system('gzip -f '//sFile_inp)
       
         sFile_inp = trim(sINI%dirout)//"ITW_day.dat"
         sFile_out = trim(sINI%dirout)//"ITW_mon.dat"
-        CALL sOUT_ALL_tscale(sFile_inp, sFile_out, nRow_skip, nVAR, sINI%sDate_beg_all, sINI%sDate_end_all,2,1)
+        CALL sOUT_ALL_tscale(sFile_inp, sFile_out, nRow_skip, size(itw_values), sINI%sDate_beg_all, sINI%sDate_end_all,2,1)
       
         sFile_inp = trim(sINI%dirout)//"ITW_day.dat"
         sFile_out = trim(sINI%dirout)//"ITW_year.dat"
-        CALL sOUT_ALL_tscale(sFile_inp, sFile_out, nRow_skip, nVAR, sINI%sDate_beg_all, sINI%sDate_end_all,4,1)
+        CALL sOUT_ALL_tscale(sFile_inp, sFile_out, nRow_skip, size(itw_values), sINI%sDate_beg_all, sINI%sDate_end_all,4,1)
     end if
     !!compute daily/monthly/yearly STP,SWP,SIN-----------------------------------------------------------END
       
@@ -961,4 +981,3 @@ SUBROUTINE MENDIN(sSCE,sINI)
 
     return
 END !!SUBROUTINE MENDIN
-

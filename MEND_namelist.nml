@@ -14,7 +14,13 @@
     iModel = 0
     
 !!Carbon_only ("C") or Carbon-Nitrogen ("CN") 
-    ssMEND = 'C'
+    ssMEND = 'CN'
+
+!!ALT frozen-soil scheme
+!! iALT_type = 0: non-frozen soil
+!! iALT_type = 1: permafrost
+!! iALT_type = 2: seasonally frozen soil
+    iALT_type = 1
 
 !!select a range of rows to compute obj for iModel=3 (Sobol Sensitivity)
 !! iSA_range(1:2) = begin:end id; 
@@ -34,24 +40,24 @@
 
 !!----------------------------------------------------------------------------------
 !!Site Name (used as prefix of output files)
-    sSite = 'Haibei_M'
+    sSite = 'Beiluhe'
 !!BIOME !!'ASM' = arid|semiarid|mediterranean; 'MGC'=mesic grassland & cropland; 'MDF'=Mesic Deciduous Forest; 'MCF'=MEsic Conifer Forest; used by fSWP()
-    sBIOME ='ASM'
+    sBIOME ='MGC'
 !!SOM !!'SOD' = disturbed soil; 'SOL'=intact soil; 'LIT'=litter; used by fSWP()                 
     sSOM = 'SOL'
 !!Site Altitude [m]
-    Altitude = 3216
+    Altitude = 4635
 !!----------------------------------------------------------------------------------    
 !!Directories for input and output
     Dir_Input   = 'userio/inp/'
     Dir_Output  = 'userio/out/'
 !!----------------------------------------------------------------------------------
 !!All Input Data (Temperature|Water|Litter) starting|ending date
-    ssDate_beg_all = '20170101'
-    ssDate_end_all = '20210930'
+    ssDate_beg_all = '20100101'
+    ssDate_end_all = '20131231'
 !!Simulation starting|ending date [CURRENTLY sDate_beg_sim >= sDate_beg_all]
-    ssDate_beg_sim = '20170101'
-    ssDate_end_sim = '20210930'
+    ssDate_beg_sim = '20100101'
+    ssDate_end_sim = '20131231'
 !!----------------------------------------------------------------------------------
 !!soil initialization file; 
     sSOIL_INI_file = 'SOIL_INI.dat'
@@ -63,30 +69,24 @@
     sUnits_ST   = 'C'
     step_ST     = 'daily'
     nfile_ST    = 1
-    sfilename_ST = 'STP_day_W.dat'
+    sfilename_ST = 'STP_day_CK.dat'
     ST_constant = 20
 
-!!soil Fdep data: [0-No,1-Yes], units, time-step ['hourly','daily','monthly'], # of files
-    ifdata_Fdep   = 1
-    sUnits_Fdep   = 'cm'
-    step_Fdep     = 'daily'
-    nfile_Fdep    = 1
-    sfilename_Fdep = 'Fdep_day_W.dat'
-    Fdep_constant = 20
-
-!!soil Tdep data: [0-No,1-Yes], units, time-step ['hourly','daily','monthly'], # of files
-    ifdata_Tdep   = 1
-    sUnits_Tdep   = 'cm'
-    step_Tdep     = 'daily'
-    nfile_Tdep    = 1
-    sfilename_Tdep = 'Tdep_day_W.dat'
-    Tdep_constant = 20
+!!soil TEMPERATURE data used only for freeze-thaw front generation:
+!! ifdata_STP_FT = 0 -> use the same STP series as the main MEND temperature input
+!! ifdata_STP_FT = 1 -> read a separate temperature file only for Fdep/Tdep calculation
+!! Recommended: use near-surface soil temperature, preferably the 5 cm soil temperature series, for freeze-thaw front calculation.
+    ifdata_STP_FT   = 1
+    sUnits_STP_FT   = 'C'
+    step_STP_FT     = 'daily'
+    nfile_STP_FT    = 1
+    sfilename_STP_FT = 'STP10_CK.dat'
 
 !!soil rentention curve; van-Genuchten equation; used by fSWC2SWP()|fSWP2SWC() [Tuller & Or, 2004]
-    vg_SWCres   = 0.129   
-    vg_SWCsat   = 0.47   
-    vg_alpha    = 0.030    
-    vg_n        = 1.37
+    vg_SWCres   = 0.058   
+    vg_SWCsat   = 0.37   
+    vg_alpha    = 0.035    
+    vg_n        = 3.19
 
 !!Saturated hydraulic conductivity (cm/h)
     Ksat        = 15
@@ -97,7 +97,7 @@
     sUnits_SM   = 'percent'
     step_SM     = 'daily'
     nfile_SM    = 1
-    sfilename_SM = 'SWC_day_W.dat'
+    sfilename_SM = 'SWC_day_CK.dat'
     SM_constant = 45
 
 !!Type-1 INPUT (GPP or litter fall), whether provide data; or constant input (gdw: g dry mass):
@@ -112,7 +112,7 @@
     sUnits_type1    = 'mgC-cm2-d'
     step_type1      = 'daily'
     nfile_type1     = 1
-    sfilename_type1 = 'SIN_day_W.dat'
+    sfilename_type1 = 'SIN_day_CK.dat'
     Input_type1_constant = 0
     
 !!Type-1 INPUT (litterfall), Fraction to POC1, POC2, DOC pools; see [Bonan et al., GCB, 2013, 19, 957-974]
@@ -142,7 +142,7 @@
     step_pH     = 'monthly'
     nfile_pH    = 0
     sfilename_pH = 'SPH_mon.dat'
-    spH_constant = 8.38
+    spH_constant = 8.42
 !!----------------------------------------------------------------------------------
 !!C:N [mg-C/mg-N] litterfall, CWD(course woody debris), root
     CN_ratio_input  = 30, 168, 41
@@ -185,20 +185,20 @@
     Cali_varid(1:4)             =  1,                   2,                  3,                  4
     Cali_VAR(1:4)               = 'Rh',                 'Ra',               'Rs',              'MBC'
     Cali_Units(1:4)             = 'mgC-cm3-h',          'mgC-cm3-h',        'mgC-cm3-h',       'mgC-cm3'
-    Cali_Calibrate(1:4)         =  0,                   0,                  1,                  1
-    Cali_tstep(1:4)             =  1,                   1,                  1,                  1
-    Cali_obs_file(1:4)          = 'Rh.obs',            'Ra.obs',           'Rs_W.obs',          'MBC_W.obs'
+    Cali_Calibrate(1:4)         =  1,                   0,                  1,                  1
+    Cali_tstep(1:4)             =  2,                   1,                  2,                  1
+    Cali_obs_file(1:4)          = 'Rh_CK.obs',          'Ra.obs',           'Rs_CK.obs',        'MBC_CK.obs'
     Cali_obs_file_column(1:4)   =  2,                   2,                  2,                  2
     Cali_OBJ(1:4)               = 'NSEC',               'NSEC',             'NSEC',             'MARt'
-    Cali_OBJ_Weight(1:4)        =  700,                 200,                900,                500
+    Cali_OBJ_Weight(1:4)        =  900,                 200,                900,                300
     Cali_OBJ_Tolerance(1:4)     =  0,                   0,                  0,                  0.1
 
     Cali_varid(5:8)             =  5,                   6,                  7,                  8         
     Cali_VAR(5:8)               = 'CO2',                'SOC',              'SOC_ISO',          'EA_LIG'
     Cali_Units(5:8)             = 'mgC-cm3-h',          'mgC-cm3',          'permil',          'mgC-cm3-h'
-    Cali_Calibrate(5:8)         =  0,                   1,                  0,                  0
+    Cali_Calibrate(5:8)         =  0,                   0,                  0,                  0
     Cali_tstep(5:8)             =  1,                   1,                  2,                  2    
-    Cali_obs_file(5:8)          = 'CO2.obs',            'SOC_W.obs',        'SO_ISO.obs',       'ENZC_LIG.obs'
+    Cali_obs_file(5:8)          = 'CO2.obs',            'SOC.obs',         'SO_ISO.obs',       'ENZC_LIG.obs'
     Cali_obs_file_column(5:8)   =  2,                   2,                  2,                  2
     Cali_OBJ(5:8)               = 'AVGr',               'MARt',             'MARE',            'CORR'
     Cali_OBJ_Weight(5:8)        =  2,                   400                 0,                  2
@@ -208,19 +208,19 @@
     Cali_VAR(9:12)              = 'EA_CEL',            'EA_MOM',           'SOM_CN',            'MB_CN'
     Cali_Units(9:12)            = 'mgC-cm3-h',          'mgC-cm3-h',        'mgC-mgN',          'mgC-mgN'
     Cali_Calibrate(9:12)        =  0,                   0,                  0,                  1
-    Cali_tstep(9:12)            =  2,                   4,                  5,                  2
-    Cali_obs_file(9:12)         = 'ENZC_CEL.obs',       'ENZ_MOM.obs',      'SOM_CN.obs',       'MB_CN_W.obs'
+    Cali_tstep(9:12)            =  2,                   4,                  5,                  1
+    Cali_obs_file(9:12)         = 'ENZC_CEL.obs',       'ENZ_MOM.obs',      'SOM_CN.obs',       'MB_CN_CK.obs'
     Cali_obs_file_column(9:12)  =  2,                   2,                  2,                  2
     Cali_OBJ(9:12)              = 'CORR',               'CORR',             'MARE',             'MARE'
-    Cali_OBJ_Weight(9:12)       =  2,                   0,                  10,                 600
+    Cali_OBJ_Weight(9:12)       =  2,                   0,                  10,                 500
     Cali_OBJ_Tolerance(9:12)    =  0,                   0,                  0,                  0.2
 
     Cali_varid(13:16)           =  13,                  14,                 15,                 16
     Cali_VAR(13:16)             = 'DOM_CN',             'NH4',              'NO3',              'NO3+NO2'
     Cali_Units(13:16)           = 'mgC-mgN',            'mgN-cm3',          'mgN-cm3',          'mgN-cm3'
-    Cali_Calibrate(13:16)       =  0,                   0,                  0,                  0
-    Cali_tstep(13:16)           =  1,                   1,                  1,                  2
-    Cali_obs_file(13:16)        = 'SOM_CN.obs',         'NH4.obs',         'NO3.obs',          'NO3_NO2.obs'
+    Cali_Calibrate(13:16)       =  0,                   1,                  1,                  0
+    Cali_tstep(13:16)           =  1,                   2,                  2,                  2
+    Cali_obs_file(13:16)        = 'SOM_CN.obs',         'NH4_CK.obs',       'NO3_CK.obs',       'NO3_NO2.obs'
     Cali_obs_file_column(13:16) =  2,                   2,                  2,                  2
     Cali_OBJ(13:16)             = 'MARE',               'MARE',             'MARE',             'MARE'
     Cali_OBJ_Weight(13:16)      =  5,                   400,                400,                10
@@ -363,20 +363,20 @@
 
     Pname(17:19)    =   'Vg',   'alpha','KD'
     Pinitial(17:19) =   0.01,   0.2,    0.26
-    Plow(17:19)     =   0.008,   0.03,   0.10
-    Phigh(17:19)    =   0.06,   0.4,   0.30
-    Pcal(17:19)     =   1,      1,      0
+    Plow(17:19)     =   0.001,  0.03,   0.09
+    Phigh(17:19)    =   0.06,   0.4,    0.30
+    Pcal(17:19)     =   1,      1,      1
 
     Pname(20:21)    =   'Yg',   'Ygsl'
     Pinitial(20:21) =   0.30,   0.01
-    Plow(20:21)     =   0.10,   0.005
+    Plow(20:21)     =   0.05,   0.005
     Phigh(20:21)    =   0.24,   0.013
     Pcal(20:21)     =   1,      0
 
     Pname(22:24)    =   'Q10', 'gamma','beta'
     Pinitial(22:24) =   2.0,    1.0,    0.001
     Plow(22:24)     =   1.2,    0.01,   0.005
-    Phigh(22:24)    =   2.5,    10.0,   0.02
+    Phigh(22:24)    =   2.5,    10.0,   0.05
     Pcal(22:24)     =   0,      1,      1
 
     Pname(25:27)    =   'WPA2D','tau',  'wdorm'
@@ -423,12 +423,9 @@
 
 
  !!                   LF0              r0             fRa            fINP              VP             KP1             fKM             gPO            Qmax             Kba            Kdes              rE             pEP            fpEM              fD              gD              Vg           alpha              KD              Yg             kYg             Q10           gamma            beta           WPA2D             tau           wdorm         VNup_MB        KsNH4_MB        KsNO3_MB            VNif            VNit         VDenit1          fpENZN           KsNif           KsNit        KsDenit1        KsDenit2         VNup_VG        KsNH4_VG        KsNO3_VG          rNleach         bNup_VG            wNUI       Qmax_NH4        Kba_NH4             Kp2u            Ku2p         ALTa            ALTb            ALTc    
-    Pinitial =  0.61000000,     0.38154832,     0.20000000,     0.40000000,    20.00000000,    60.00000000,    10.00000000,     0.10000000,     3.60000000,     8.70000000,     0.00530000,     0.02999799,     0.01000038,     2.99880905,     0.80000000,     0.40000000,     0.01784255,     0.49983193,     0.29999637,     0.30636201,     0.01000000,     1.80000000,     7.40569277,     0.00146092,     0.46000000,     0.39000000,     3.38000000,     0.09903985,     0.00012000,     0.00980000,     0.09999697,   975.92207199,     0.89435228,     9.50000000,     0.40000000,     0.05500000,     0.02000000,     0.09600000,     0.00000123,     0.00120000,     0.00180000,     0.02000000,     0.50000000,     1.40000000,     0.00010000,  1900.00000000,     0.00001000,     0.00200000,     0.54000000,     0.60000000,     0.05000000,
+    Pinitial =  0.30000000,     0.10158993,     0.18500000,     0.40000000,    79.00000000,    70.00000000,    12.00000000,     0.40000000,     3.50000000,     4.70000000,     0.00530000,     0.00863534,     0.09999989,     4.99961685,     0.80000000,     0.70000000,     0.00100472,     0.10426095,     0.09002895,     0.05000012,     0.00700000,     1.80000000,     0.19514529,     0.04999920,     0.46000000,     0.39000000,     3.38000000,     0.01409514,     0.00600000,     0.00040000,     0.00104710,     5.58654634,     0.00119351,     0.24000000,     0.35000000,     0.07900000,     0.00600000,     0.06000000,     0.00000646,     0.00120000,     0.00180000,     0.02000000,     0.50000000,     1.03000000,     0.00500000,    12.00000000,     0.00400000,     0.00880000,     0.54000000,     0.60000000,     0.10000000,
 
-!! Above: best
-!!    ALT scalar 0.61000000,     0.38154832,     0.20000000,     0.40000000,    20.00000000,    60.00000000,    10.00000000,     0.10000000,     3.60000000,     8.70000000,     0.00530000,     0.02999799,     0.01000038,     2.99880905,     0.80000000,     0.40000000,     0.01784255,     0.49983193,     0.29999637,     0.30636201,     0.01000000,     1.80000000,     7.40569277,     0.00146092,     0.46000000,     0.39000000,     3.38000000,     0.09903985,     0.00012000,     0.00980000,     0.09999697,   975.92207199,     0.89435228,     9.50000000,     0.40000000,     0.05500000,     0.02000000,     0.09600000,     0.00000123,     0.00120000,     0.00180000,     0.02000000,     0.50000000,     1.40000000,     0.00010000,  1900.00000000,     0.00001000,     0.00200000,     0.54000000,     0.60000000,     0.05000000,
-!!    no ALT  =  0.61000000,     0.01003853,     0.20000000,     0.40000000,    20.00000000,    60.00000000,    10.00000000,     0.10000000,     3.60000000,     8.70000000,     0.00530000,     0.00953986,     0.06732685,     2.06164550,     0.80000000,     0.40000000,     0.04527004,     0.02577490,     0.14068692,     0.10443686,     0.01000000,     1.80000000,     0.01044060,     0.04994547,     0.46000000,     0.39000000,     3.38000000,     0.00010303,     0.00012000,     0.00980000,     0.09999880,   507.63942516,     0.99776545,     9.50000000,     0.40000000,     0.05500000,     0.02000000,     0.09600000,     0.00003204,     0.00120000,     0.00180000,     0.02000000,     0.50000000,     1.40000000,     0.00010000,  1900.00000000,     0.00001000,     0.00200000,     0.54000000,     0.60000000,     0.05000000,
-!! initial
-!!    Pinitial = 0.10000000,     0.01000000,     0.20000000,     0.30000000,    50.00000000,    60.00000000,    10.00000000,     1.00000000,     1.50000000,     6.00000000,     0.00600000,     0.00012289,     0.00147568,     4.50361918,     0.75000000,     0.50000000,     0.00425194,     0.05012233,     0.00010034,     0.20109320,     0.00520677,     1.80000000,     0.01030726,     0.00100000,     0.46000000,     0.39000000,     3.38000000,     0.10000000,     0.00018000,     0.00041000,     0.06350410,   185.28188371,     0.86952628,     1.00000000,     0.10000000,     0.00120000,     0.00180000,     0.00180000,     0.00003296,     0.00120000,     0.00180000,     0.02000000,     0.50000000,     3.38000000,    0.00574420,   100.00000000,    0.00000500,     0.00100000,    
+ !! 0.30000000,     0.10158993,     0.18529655,     0.40000000,    79.84772322,    70.00000000,    12.00000000,     0.40000000,     3.50000000,     4.70000000,     0.00530000,     0.00863534,     0.09999989,     4.99961685,     0.80000000,     0.70000000,     0.00100472,     0.10426095,     0.09002895,     0.05000012,     0.00689307,     1.80000000,     0.19514529,     0.04999920,     0.46000000,     0.39000000,     3.38000000,     0.01409514,     0.00600000,     0.00040000,     0.00104710,     5.58654634,     0.00119351,     0.24000000,     0.35000000,     0.07900000,     0.00600000,     0.06000000,     0.00000646,     0.00120000,     0.00180000,     0.02000000,     0.50000000,     1.03000000,     0.00500000,    12.00000000,     0.00400000,     0.00880000,     0.54000000,     0.60000000,     0.10000000,
+
 
  /  

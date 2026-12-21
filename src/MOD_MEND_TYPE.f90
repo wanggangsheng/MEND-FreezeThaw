@@ -14,7 +14,7 @@ MODULE MOD_MEND_TYPE
     INTEGER, PARAMETER:: const_nPAR         = 66                    !# of parameters in sMEND_PAR
     INTEGER, PARAMETER:: const_nPAR0        = 51                    !# of parameters for calibration
     INTEGER, PARAMETER:: const_nVAR0        = 46                    !# of variables for calibration
-    INTEGER, PARAMETER:: const_nRATE        = 45                    !# of derived rates in '*_RATE_*.out', 19
+    INTEGER, PARAMETER:: const_nRATE        = 47                    !# of derived rates in '*_RATE_*.out', 19
     
     INTEGER, PARAMETER:: const_nPOM = 2                             !# of particular organic carbon pools
     INTEGER, PARAMETER:: const_nISO = 2                             !# of isotopes, e.g., C12, C14, C13
@@ -386,6 +386,7 @@ MODULE MOD_MEND_TYPE
         INTEGER iENZN_Allocate                         !Nitrogen Enzyme Allocation: 0-weighting factor = N pool, 1-weighting factor = N-Pool/Half-saturation-constant
         INTEGER iHR                                    !HR calculation method, fraction of [0: potential uptake, 1: actual uptake]
         INTEGER iTmp_Func                              !sINI%iTmp_Func: temperature response function [0: Arrhenius Equation, 1: Q10 Equation]
+        INTEGER iALT_type                              !0: non-frozen soil; 1: permafrost; 2: seasonally frozen soil
         INTEGER nVARopt                                !# of observed response variables for optimization
         CHARACTER(len=20):: Name_VARopt(const_nVAR0)   !Names of Variables selected for comparison/optimization
         INTEGER nOBS_tot                               !total # of observations for those output variables, = sum(VARopt_int(:, 2) )
@@ -460,6 +461,7 @@ MODULE MOD_MEND_TYPE
         REAL(8), ALLOCATABLE:: dOBS_opt(:, :)          !date,obs,iVARopt
         REAL(8), ALLOCATABLE:: dSIM_opt(:, :)          !date,sim,sim_sd
         REAL(8), ALLOCATABLE:: STP(:)                  ![C], soil temperature
+        REAL(8), ALLOCATABLE:: STP_FT(:)               ![C], soil temperature used only for freeze-thaw front generation
         REAL(8), ALLOCATABLE:: Fdep(:)                 ![cm], frozen depth (mark0303)
         REAL(8), ALLOCATABLE:: Tdep(:)                 ![cm], thaw depth (mark0303)
         REAL(8), ALLOCATABLE:: SWC(:)                  ![fraction],soil water content
@@ -490,4 +492,3 @@ MODULE MOD_MEND_TYPE
       
 !-----------------------------------------------------------------------------! 
 END MODULE MOD_MEND_TYPE 
-
